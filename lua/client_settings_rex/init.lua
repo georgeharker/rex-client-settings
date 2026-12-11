@@ -1,0 +1,350 @@
+-- client_settings_rex: save Rex.app settings to a JSON file and restore them.
+--
+-- Rex has no API to read client settings yet, so `save` copies the app's stored
+-- preferences (`defaults export` + `plutil`) to JSON, as stored: same keys,
+-- same values, machine state left out, data blobs that hold JSON decoded.
+--
+-- `restore` only performs the app's own setting actions (client.perform), never
+-- `defaults write`. MAP below says which action sets each stored key; keys with
+-- no action stay in the file as a record and are reported as not restored.
+-- When Rex adds a settings read API, replace read_prefs() with it.
+--
+-- Actions:
+--   client_settings_save                       write the JSON file
+--   client_settings_restore  [dry_run=true]    perform the saved settings
+--
+-- opts.file    JSON path (default: client-settings.json beside the real path of init.lua)
+-- opts.domain  preferences domain (default: com.superlogical.rex)
+
+local M = {}
+
+local P = "client.setting."
+local W = "Workspace."
+
+-- Machine state, never saved.
+local SKIP = {
+  ["RexSync.servers"] = true,
+  ["Workspace.lastFocusedSession"] = true,
+  ["Workspace.programActivitySeen"] = true,
+  ["Workspace.launchKeyboardLayoutID"] = true,
+  ["Workspace.openWindows"] = true,
+  ["Workspace.sessionOrder"] = true,
+  ["Workspace.sidebarWidth"] = true,
+  ["Workspace.mutedTabs"] = true,
+  ["Workspace.unreadMarks"] = true,
+  ["rex.local-server.cached-route.v1"] = true,
+  ["rex.sync.hosts-migrated.v1"] = true,
+  ["rex.server.hosted-web-client-origin-removed"] = true,
+}
+local SKIP_PREFIX = { "NS", "Apple", "SU", "Onboarding.", "Shortcuts.", "com.apple." }
+
+---@class ClientSettingMapping
+---@field action string   the action that sets this key
+---@field kind "bool"|"number"|"string"|"enum"
+---@field arg? string     argument name (default "value")
+---@field scale? number   action value = stored value * scale (stored 0.7 -> 70)
+---@field raw? table<string, string>  enum choice -> stored value, where not camelCase
+
+-- Stored key -> setting action. Enum values are stored camelCase
+-- (active_panes -> activePanes) unless `raw` says otherwise.
+---@type table<string, ClientSettingMapping>
+local MAP = {
+  [W .. "notificationPosition"]               = { action = P .. "notifications.overview.position", kind = "enum" },
+  [W .. "showsProgramStatusInTabs"]           = { action = P .. "notifications.activity.tab_activity", kind = "bool" },
+  [W .. "showsIdleProgramsInActivity"]        = { action = P .. "notifications.activity.idle_in_activity", kind = "bool" },
+  [W .. "showsProgramActivityNotifications"]  = { action = P .. "notifications.activity.system_notifications", kind = "bool" },
+  [W .. "showsProgramActivityDockBadge"]      = { action = P .. "notifications.activity.dock_badge", kind = "bool" },
+  [W .. "playsProgramActivitySounds"]         = { action = P .. "notifications.activity.sounds", kind = "bool" },
+  [W .. "programActivitySoundVolume"]         = { action = P .. "notifications.activity.sound_volume", kind = "number" },
+  [W .. "allowsTerminalNotifications"]        = { action = P .. "notifications.macos.terminal_notifications", kind = "bool" },
+  [W .. "appearance"]                         = { action = P .. "interface.appearance.scheme", kind = "enum" },
+  [W .. "interfaceStyle"]                     = { action = P .. "interface.appearance.style", kind = "enum" },
+  [W .. "toolbarBehavior"]                    = { action = P .. "interface.toolbar.auto_hide_toolbar", kind = "enum" },
+  [W .. "tabsFillAvailableSpace"]             = { action = P .. "interface.tab_behavior.fill", kind = "bool" },
+  [W .. "lastTabCloseBehavior"]               = { action = P .. "interface.tab_closing.last_tab", kind = "enum" },
+  [W .. "tabIconColorMode"]                   = { action = P .. "interface.tabs.color", kind = "enum" },
+  [W .. "shellIconTheme"]                     = { action = P .. "interface.tabs.shell_icon_theme", kind = "enum", raw = { theme = "themed" } },
+  [W .. "tabIconCount"]                       = { action = P .. "interface.tabs.count", kind = "number" },
+  [W .. "paneDensity"]                        = { action = P .. "interface.panes.density", kind = "enum" },
+  [W .. "paneHeaderVisibility"]               = { action = P .. "interface.panes.headers", kind = "enum" },
+  [W .. "sidebarTextPointSize"]               = { action = P .. "interface.window.sidebar_text_size", kind = "number" },
+  [W .. "preservesWindowWidthOnSidebarToggle"] = { action = P .. "interface.window.window_width", kind = "bool" },
+  [W .. "sidebarSwipe"]                       = { action = P .. "interface.window.sidebar_swipe", kind = "enum" },
+  [W .. "terminalPaddingX"]                   = { action = P .. "interface.pane_padding.horizontal", kind = "number" },
+  [W .. "terminalPaddingY"]                   = { action = P .. "interface.pane_padding.vertical", kind = "number" },
+  [W .. "terminalPaddingColor"]               = { action = P .. "interface.pane_padding.color", kind = "enum" },
+  [W .. "tintsPanesWithProgramBackground"]    = { action = P .. "interface.pane_padding.program_background", kind = "bool" },
+  [W .. "showsActivePaneBorder"]              = { action = P .. "interface.active_panes.active_border", kind = "bool" },
+  [W .. "activePaneBorderColor"]              = { action = P .. "interface.active_panes.active_border_color", kind = "enum" },
+  [W .. "activePaneBorderOpacity"]            = { action = P .. "interface.active_panes.active_border_opacity", kind = "number", scale = 100 },
+  [W .. "activePaneBorderTransition"]         = { action = P .. "interface.active_panes.active_border_animation", kind = "enum" },
+  [W .. "inactivePaneContentOpacity"]         = { action = P .. "interface.inactive_panes.content_opacity", kind = "number", scale = 100 },
+  [W .. "inactivePaneSurfaceOpacity"]         = { action = P .. "interface.inactive_panes.surface_opacity", kind = "number", scale = 100 },
+  [W .. "balancesSplitsOnCreation"]           = { action = P .. "interface.splits_focus.autobalance", kind = "bool" },
+  [W .. "focusFollowsMouse"]                  = { action = P .. "interface.splits_focus.focus_follows_mouse", kind = "bool" },
+  [W .. "usesGestures"]                       = { action = P .. "interface.keyboard_trackpad.use_gestures", kind = "bool" },
+  [W .. "animationStyle"]                     = { action = P .. "interface.animation.style", kind = "enum" },
+  [W .. "appIconVisibility"]                  = { action = P .. "interface.app_icon.show_app_icon", kind = "enum" },
+  [W .. "showsWindowOnLaunch"]                = { action = P .. "interface.launch.show_window", kind = "bool" },
+  [W .. "lightThemeID"]                       = { action = P .. "themes.light.palette", kind = "string" },
+  [W .. "lightUsesExtendedThemePalette"]      = { action = P .. "themes.light.extended_palette", kind = "bool" },
+  [W .. "darkThemeID"]                        = { action = P .. "themes.dark.palette", kind = "string" },
+  [W .. "darkUsesExtendedThemePalette"]       = { action = P .. "themes.dark.extended_palette", kind = "bool" },
+  [W .. "terminalFontName"]                   = { action = P .. "terminal.typography.font", kind = "string" },
+  [W .. "terminalFontPointSize"]              = { action = P .. "terminal.typography.size", kind = "number" },
+  [W .. "terminalFontStyle"]                  = { action = P .. "terminal.typography.style", kind = "string" },
+  [W .. "terminalAllowsLigatures"]            = { action = P .. "terminal.advanced_fonts.ligatures", kind = "bool" },
+  [W .. "terminalSynthesizesMissingStyles"]   = { action = P .. "terminal.advanced_fonts.synthesize", kind = "bool" },
+  [W .. "terminalFontSmoothing"]              = { action = P .. "terminal.advanced_fonts.smoothing", kind = "bool" },
+  [W .. "terminalImproveTextContrast"]        = { action = P .. "terminal.colors.contrast", kind = "bool" },
+  [W .. "terminalUseThemePalette"]            = { action = P .. "terminal.colors.palette", kind = "bool" },
+  [W .. "terminalCursorBlinkIntervalMilliseconds"] = { action = P .. "terminal.cursor.interval", kind = "number" },
+  [W .. "terminalCursorStyle"]                = { action = P .. "terminal.cursor.style", kind = "enum" },
+  [W .. "terminalCursorStyleForced"]          = { action = P .. "terminal.cursor.force", kind = "bool" },
+  [W .. "cursorShadersEnabled"]               = { action = P .. "terminal.cursor.shaders", kind = "bool" },
+  [W .. "cursorShader"]                       = { action = P .. "terminal.cursor.shader", kind = "enum" },
+  [W .. "showsKeySequenceHints"]              = { action = P .. "terminal.keyboard.sequence_hints", kind = "bool" },
+  [W .. "terminalOptionKeyBehavior"]          = { action = P .. "terminal.keyboard.option", kind = "enum" },
+  [W .. "terminalSmoothScrolling"]            = { action = P .. "terminal.scrolling.smooth", kind = "bool" },
+  [W .. "terminalCopyOnSelect"]               = { action = P .. "terminal.selection.copy_on_select", kind = "bool" },
+  [W .. "terminalCopyAnimation"]              = { action = P .. "terminal.selection.play_animation_on_copy", kind = "bool" },
+  [W .. "terminalSelectionForeground"]        = { action = P .. "terminal.selection.foreground", kind = "enum" },
+  [W .. "terminalSelectionBackground"]        = { action = P .. "terminal.selection.background", kind = "enum" },
+  [W .. "terminalSelectionRoundedCorners"]    = { action = P .. "terminal.selection.corners", kind = "bool" },
+  [W .. "terminalCustomSchemeLinks"]          = { action = P .. "terminal.links.custom_schemes", kind = "enum" },
+  [W .. "insertPathShowsRecentPaths"]         = { action = P .. "terminal.path_browser.recent_paths", kind = "bool" },
+  [W .. "prefersGeneratedTitles"]             = { action = P .. "terminal.titles.prefer_generated", kind = "bool" },
+  [W .. "terminalStartupCommand"]             = { action = P .. "terminal.shell.command", kind = "string" },
+  [W .. "sshAgentChoice"]                     = { action = P .. "remote_hosts.ssh.agent", kind = "enum" },
+  [W .. "sshAgentCustomPath"]                 = { action = P .. "remote_hosts.ssh.custom_path", kind = "string" },
+  ["rex.developer-mode-enabled"]              = { action = P .. "developer.mode.enabled", kind = "bool" },
+  [W .. "experiments.terminalGridAnchor"]     = { action = P .. "developer.experimental.terminal_anchor", kind = "enum" },
+  [W .. "experiments.usesNewQuickSwitcher"]   = { action = P .. "developer.experimental.new_quick_switcher", kind = "bool" },
+  ["RexAppUpdateChannel"]                     = { action = "client.update.set_channel", kind = "enum", arg = "channel" },
+}
+
+-- Per-status activity preferences: one JSON blob, one action per status.
+local STATUS_KEY = W .. "programActivityStatusPreferences"
+local STATUS_FIELDS = {
+  isEnabled = "value", showsInTabs = "tabs", showsNotification = "notifications",
+  badgesDockIcon = "dock_badge", playsSound = "sound", sound = "sound_name",
+}
+
+local config = { domain = "com.superlogical.rex" }
+
+---------------------------------------------------------------------------
+
+---@param key string
+local function skipped(key)
+  if SKIP[key] then return true end
+  for _, p in ipairs(SKIP_PREFIX) do
+    if key:sub(1, #p) == p then return true end
+  end
+  return false
+end
+
+---@param argv string[]
+---@param opts? RexExecOptions
+---@return string
+local function sh(argv, opts)
+  local r, err = rex.exec(argv, opts)
+  if not r then error(argv[1] .. ": " .. tostring(err), 0) end
+  if not r.ok then error(table.concat(argv, " ") .. ": " .. r.stderr, 0) end
+  return r.stdout
+end
+
+-- plutil key paths split on dots, so escape the dots inside a key.
+---@param key string
+local function esc(key) return (key:gsub("%.", "\\.")) end
+
+---@return string
+local function settings_path()
+  if config.file then return config.file end
+  local cfg = (os.getenv("XDG_CONFIG_HOME") or (os.getenv("HOME") .. "/.config")) .. "/rex/init.lua"
+  local real = sh({ "realpath", cfg }):gsub("%s+$", "")
+  return (real:gsub("/[^/]+$", "")) .. "/client-settings.json"
+end
+
+-- Sorted, indented JSON, so the file diffs cleanly.
+---@param v any
+---@param indent? string
+---@return string
+local function encode(v, indent)
+  indent = indent or ""
+  if type(v) ~= "table" then return rex.json.encode(v) or "null" end
+  local inner = indent .. "  "
+  local parts = {}
+  if #v > 0 then
+    for i = 1, #v do parts[#parts + 1] = inner .. encode(v[i], inner) end
+    return "[\n" .. table.concat(parts, ",\n") .. "\n" .. indent .. "]"
+  end
+  local keys = {}
+  for k in pairs(v) do keys[#keys + 1] = k end
+  if #keys == 0 then return "{}" end
+  table.sort(keys)
+  for _, k in ipairs(keys) do
+    parts[#parts + 1] = inner .. encode(tostring(k)) .. ": " .. encode(v[k], inner)
+  end
+  return "{\n" .. table.concat(parts, ",\n") .. "\n" .. indent .. "}"
+end
+
+-- The app's stored preferences, minus machine state. Data values holding JSON
+-- are decoded; other data is kept as { base64 = "..." }.
+---@return table<string, any>
+local function read_prefs()
+  local tmp = os.tmpname()
+  sh({ "defaults", "export", config.domain, tmp })
+  sh({ "plutil", "-convert", "xml1", tmp })
+  local f = assert(io.open(tmp, "r"))
+  local xml = f:read("*a")
+  f:close()
+
+  local prefs, remove = {}, {}
+  for key, kind in xml:gmatch("\n\t<key>(.-)</key>\n\t<(%a+)") do
+    if skipped(key) then
+      remove[#remove + 1] = key
+    elseif kind == "data" then
+      local b64 = sh({ "plutil", "-extract", esc(key), "raw", "-o", "-", tmp }):gsub("%s+", "")
+      prefs[key] = rex.json.decode(sh({ "base64", "-d" }, { stdin = b64 })) or { base64 = b64 }
+      remove[#remove + 1] = key
+    end
+  end
+  for _, key in ipairs(remove) do sh({ "plutil", "-remove", esc(key), tmp }) end
+  local rest = rex.json.decode(sh({ "plutil", "-convert", "json", "-o", "-", tmp }))
+  os.remove(tmp)
+  for k, v in pairs(rest or {}) do prefs[k] = v end
+  return prefs
+end
+
+-- The args that set stored value `v` with mapping `m`, or nil if it doesn't fit.
+---@param m ClientSettingMapping
+---@param v any
+---@return table?
+local function to_args(m, v)
+  local arg = m.arg or "value"
+  if m.kind == "bool" and type(v) == "boolean" then return { [arg] = v } end
+  if m.kind == "number" and type(v) == "number" then return { [arg] = v * (m.scale or 1) } end
+  if m.kind == "string" and type(v) == "string" then return { [arg] = v } end
+  if m.kind == "enum" and type(v) == "string" then
+    for choice, raw in pairs(m.raw or {}) do
+      if raw == v then return { [arg] = choice } end
+    end
+    return { [arg] = (v:gsub("(%u)", function(c) return "_" .. c:lower() end)) }
+  end
+  return nil
+end
+
+-- Every action to perform for a saved file, as { action, args } in a stable order,
+-- and the keys nothing restores.
+---@param prefs table<string, any>
+---@return { action: string, args: table }[], string[]
+local function plan(prefs)
+  local steps, left = {}, {}
+  for key, v in pairs(prefs) do
+    local m = MAP[key]
+    local args = m and to_args(m, v)
+    if args then
+      steps[#steps + 1] = { action = m.action, args = args }
+    elseif key == STATUS_KEY and type(v) == "table" then
+      for status, fields in pairs(v) do
+        local a = {}
+        for stored, arg in pairs(STATUS_FIELDS) do
+          if fields[stored] ~= nil then a[arg] = fields[stored] end
+        end
+        steps[#steps + 1] = { action = P .. "notifications.activity.status_" .. status, args = a }
+      end
+    else
+      left[#left + 1] = key
+    end
+  end
+  table.sort(steps, function(a, b) return a.action < b.action end)
+  table.sort(left)
+  return steps, left
+end
+
+-- The app to restore into: the client that ran the action if it is an app,
+-- else the only connected app.
+---@param ctx RexContext?
+---@param want string?
+---@return string
+local function app_client(ctx, want)
+  if want then return want end
+  local list, err = rex.call("client.list")
+  if not list then error(err, 0) end
+  local apps = {}
+  for _, c in ipairs(list.clients or {}) do
+    if c.info and c.info.kind == "app" then
+      if ctx and c.client_id == ctx.client_id then return c.client_id end
+      apps[#apps + 1] = c.client_id
+    end
+  end
+  if #apps ~= 1 then error(#apps .. " Rex apps are connected; pass client_id", 0) end
+  return apps[1]
+end
+
+function M.save()
+  local path = settings_path()
+  local prefs = read_prefs()
+  local f = assert(io.open(path, "w"))
+  f:write(encode({ domain = config.domain, prefs = prefs }), "\n")
+  f:close()
+  local steps, left = plan(prefs)
+  return { path = path, restorable = #steps, record_only = left }
+end
+
+---@param ctx RexContext?
+---@param args { dry_run?: boolean, client_id?: string }?
+function M.restore(ctx, args)
+  args = args or {}
+  local path = settings_path()
+  local f = assert(io.open(path, "r"))
+  local doc = rex.json.decode(f:read("*a"))
+  f:close()
+  if type(doc) ~= "table" or type(doc.prefs) ~= "table" then error(path .. " has no prefs", 0) end
+
+  local steps, left = plan(doc.prefs)
+  local client_id = not args.dry_run and app_client(ctx, args.client_id) or nil
+  local done, failed = {}, {}
+  for _, s in ipairs(steps) do
+    local line = s.action .. " " .. encode(s.args):gsub("%s+", " ")
+    if args.dry_run then
+      done[#done + 1] = line
+    else
+      local _, err = rex.client.perform({ client_id = client_id, action = s.action, args = s.args })
+      if err ~= nil then failed[#failed + 1] = line .. ": " .. tostring(err) else done[#done + 1] = line end
+    end
+  end
+  return { dry_run = args.dry_run or false, performed = done, failed = failed, not_restored = left }
+end
+
+---@param opts? { file?: string, domain?: string }
+function M.setup(opts)
+  opts = opts or {}
+  config.file = opts.file
+  config.domain = opts.domain or config.domain
+
+  rex.action({
+    name = "client_settings_save",
+    title = "Client Settings: Save",
+    category = "Settings",
+    description = "Save this app's settings to the client settings JSON file.",
+    run = function() return M.save() end,
+  })
+
+  rex.action({
+    name = "client_settings_restore",
+    title = "Client Settings: Restore",
+    category = "Settings",
+    description = "Apply the saved client settings to this app with its setting actions.",
+    args = {
+      type = "object",
+      properties = {
+        dry_run = { type = "boolean", description = "List the actions without performing them" },
+        client_id = { type = "string", description = "The app to restore into (default: this app)" },
+      },
+    },
+    run = function(ctx, args) return M.restore(ctx, args) end,
+  })
+end
+
+return M
