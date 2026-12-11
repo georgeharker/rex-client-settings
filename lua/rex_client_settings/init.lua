@@ -1,4 +1,4 @@
--- client_settings_rex: save Rex.app settings to a JSON file and restore them.
+-- rex_client_settings: save Rex.app settings to a JSON file and restore them.
 --
 -- Rex has no API to read client settings yet, so `save` copies the app's stored
 -- preferences (`defaults export` + `plutil`) to JSON, as stored: same keys,
@@ -13,7 +13,7 @@
 --   client_settings_save                       write the JSON file
 --   client_settings_restore  [dry_run=true]    perform the saved settings
 --
--- opts.file    JSON path (default: client-settings.json beside the real path of init.lua)
+-- opts.file    JSON path (default: ~/.config/rex/client-settings.json; writes follow symlinks)
 -- opts.domain  preferences domain (default: com.superlogical.rex)
 
 local M = {}
@@ -35,6 +35,8 @@ local SKIP = {
   ["rex.local-server.cached-route.v1"] = true,
   ["rex.sync.hosts-migrated.v1"] = true,
   ["rex.server.hosted-web-client-origin-removed"] = true,
+  ["rex.server.run-mode"] = true,      -- how this machine's server is installed
+  ["rex.server.tailnet-enabled"] = true, -- per-machine network identity
 }
 local SKIP_PREFIX = { "NS", "Apple", "SU", "Onboarding.", "Shortcuts.", "com.apple." }
 
@@ -47,6 +49,16 @@ local SKIP_PREFIX = { "NS", "Apple", "SU", "Onboarding.", "Shortcuts.", "com.app
 
 -- Stored key -> setting action. Enum values are stored camelCase
 -- (active_panes -> activePanes) unless `raw` says otherwise.
+--
+-- Coverage: MAP names every setting action a stored key could mean, but a key
+-- is only stored once you change it from its default, so untouched keys have
+-- never round-tripped. `check = true` on save verifies the whole map against
+-- live action metadata (see check_map): action exists, arg exists with the
+-- expected type, and every enum value in `raw` and in the stored prefs is a
+-- real enum choice. What checking cannot prove: a never-toggled key whose
+-- stored name isn't the action name camelCased (fails loudly at restore, the
+-- action rejects invalid values), and number ranges (no metadata; only the
+-- opacity scale=100 is confirmed empirically).
 ---@type table<string, ClientSettingMapping>
 local MAP = {
   [W .. "notificationPosition"]               = { action = P .. "notifications.overview.position", kind = "enum" },
@@ -84,6 +96,8 @@ local MAP = {
   [W .. "focusFollowsMouse"]                  = { action = P .. "interface.splits_focus.focus_follows_mouse", kind = "bool" },
   [W .. "usesGestures"]                       = { action = P .. "interface.keyboard_trackpad.use_gestures", kind = "bool" },
   [W .. "animationStyle"]                     = { action = P .. "interface.animation.style", kind = "enum" },
+  [W .. "appIcon"]                           = { action = P .. "interface.app_icon.selection", kind = "enum",
+                                                  raw = { twilight = "dark" } }, -- older builds stored "dark"
   [W .. "appIconVisibility"]                  = { action = P .. "interface.app_icon.show_app_icon", kind = "enum" },
   [W .. "showsWindowOnLaunch"]                = { action = P .. "interface.launch.show_window", kind = "bool" },
   [W .. "lightThemeID"]                       = { action = P .. "themes.light.palette", kind = "string" },
@@ -160,9 +174,8 @@ local function esc(key) return (key:gsub("%.", "\\.")) end
 ---@return string
 local function settings_path()
   if config.file then return config.file end
-  local cfg = (os.getenv("XDG_CONFIG_HOME") or (os.getenv("HOME") .. "/.config")) .. "/rex/init.lua"
-  local real = sh({ "realpath", cfg }):gsub("%s+$", "")
-  return (real:gsub("/[^/]+$", "")) .. "/client-settings.json"
+  local cfg = (os.getenv("XDG_CONFIG_HOME") or (os.getenv("HOME") .. "/.config")) .. "/rex"
+  return cfg .. "/client-settings.json"
 end
 
 -- Sorted, indented JSON, so the file diffs cleanly.
@@ -217,6 +230,9 @@ local function read_prefs()
 end
 
 -- The args that set stored value `v` with mapping `m`, or nil if it doesn't fit.
+-- Enum fallback: stored camelCase -> snake_case, which is how Rex names its
+-- enum choices. Invalid choices are rejected by the action at restore time,
+-- never silently applied.
 ---@param m ClientSettingMapping
 ---@param v any
 ---@return table?
@@ -282,14 +298,83 @@ local function app_client(ctx, want)
   return apps[1]
 end
 
-function M.save()
+-- Live action metadata from the connected app, as action -> { arg -> schema }.
+-- The schema carries each arg's type and, for enums, its list of choices.
+---@return table<string, table<string, table>>
+local function action_schemas(client_id)
+  local res, err = rex.call("client.inspect", { client_id = client_id })
+  if not res then error("client.inspect: " .. tostring(err), 0) end
+  local schemas = {}
+  for _, a in ipairs(res.actions or {}) do
+    if type(a.name) == "string" then
+      local props = a.args and a.args.properties or {}
+      schemas[a.name] = props
+    end
+  end
+  return schemas
+end
+
+-- Type name the schema uses for a mapping kind.
+local SCHEMA_TYPE = { bool = "boolean", ["number"] = "number", string = "string", ["enum"] = "string" }
+
+-- Verify MAP against live action metadata: every action exists, its arg exists
+-- with the right type, enum choices in `raw` (and for keys stored here, the
+-- stored value after camelCase conversion) are real choices. Returns a list of
+-- problem strings, empty when the map checks out.
+---@param prefs table<string, any>  the values stored on this machine, when known
+---@return string[]
+local function check_map(ctx, prefs)
+  local schemas = action_schemas(app_client(ctx))
+  local problems = {}
+  for key, m in pairs(MAP) do
+    local props = schemas[m.action]
+    if not props then
+      problems[#problems + 1] = key .. ": action " .. m.action .. " does not exist"
+    else
+      local arg = m.arg or "value"
+      local spec = props[arg]
+      if not spec then
+        problems[#problems + 1] = key .. ": " .. m.action .. " has no arg " .. arg
+      elseif spec.type and spec.type ~= SCHEMA_TYPE[m.kind] then
+        problems[#problems + 1] = key .. ": " .. m.action .. " arg " .. arg .. " is " .. tostring(spec.type) .. ", map says " .. m.kind
+      elseif m.kind == "enum" and spec.enum then
+        for choice in pairs(m.raw or {}) do
+          local ok
+          for _, c in ipairs(spec.enum) do if c == choice then ok = true end end
+          if not ok then
+            problems[#problems + 1] = key .. ": raw choice " .. choice .. " not in " .. table.concat(spec.enum, "/")
+          end
+        end
+        local v = prefs and prefs[key]
+        if type(v) == "string" and not (m.raw and next(m.raw)) then
+          local conv = (v:gsub("(%u)", function(c) return "_" .. c:lower() end))
+          local ok
+          for _, c in ipairs(spec.enum) do if c == conv then ok = true end end
+          if not ok then
+            problems[#problems + 1] = key .. ": stored " .. v .. " -> " .. conv .. " not in " .. table.concat(spec.enum, "/")
+          end
+        end
+      end
+    end
+  end
+  table.sort(problems)
+  return problems
+end
+
+function M.save(ctx, args)
+  args = args or {}
   local path = settings_path()
   local prefs = read_prefs()
   local f = assert(io.open(path, "w"))
   f:write(encode({ domain = config.domain, prefs = prefs }), "\n")
   f:close()
   local steps, left = plan(prefs)
-  return { path = path, restorable = #steps, record_only = left }
+  local out = { path = path, restorable = #steps, record_only = left }
+  if args.check then
+    local problems = check_map(ctx, prefs)
+    if #problems > 0 then out.map_problems = problems end
+  end
+  return out
 end
 
 ---@param ctx RexContext?
@@ -328,7 +413,13 @@ function M.setup(opts)
     title = "Client Settings: Save",
     category = "Settings",
     description = "Save this app's settings to the client settings JSON file.",
-    run = function() return M.save() end,
+    args = {
+      type = "object",
+      properties = {
+        check = { type = "boolean", description = "Also verify the setting map against live action metadata" },
+      },
+    },
+    run = function(ctx, args) return M.save(ctx, args) end,
   })
 
   rex.action({

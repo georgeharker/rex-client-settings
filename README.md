@@ -1,4 +1,4 @@
-# client-settings-rex
+# rex-client-settings
 
 A [Rex](https://www.superlogical.com/rex) plugin that saves Rex.app's settings to a JSON file you can
 keep in your dotfiles, and restores them on another Mac.
@@ -16,11 +16,11 @@ Rex has no API to read client settings yet, so saving reads `defaults export com
 ```lua
 amber.setup({
   plugins = {
-    { "georgeharker/client-settings-rex", main = "client_settings_rex",
+    { "georgeharker/rex-client-settings", main = "rex_client_settings",
       opts = { file = os.getenv("HOME") .. "/.dotfiles/rex/client-settings.json" } },
   },
 })
 ```
 
-Options: `file` (default: `client-settings.json` beside the real path of `init.lua`), `domain`
+Options: `file` (default: `~/.config/rex/client-settings.json` (writes follow symlinks)), `domain`
 (default `com.superlogical.rex`).
