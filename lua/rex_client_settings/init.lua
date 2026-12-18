@@ -13,8 +13,22 @@
 --   client_settings_save                       write the JSON file
 --   client_settings_restore  [dry_run=true]    perform the saved settings
 --
--- opts.file    JSON path (default: ~/.config/rex/client-settings.json; writes follow symlinks)
--- opts.domain  preferences domain (default: com.superlogical.rex)
+-- opts.file       JSON path (default: ~/.config/rex/client-settings.json; writes follow symlinks)
+-- opts.domain     preferences domain (default: com.superlogical.rex)
+-- opts.shortcuts  what to do with shortcuts changed in the app's Settings window, which the app
+--                 keeps in its own file (Shortcuts/shortcuts.json), not in its preferences, and
+--                 which no API can set:
+--                   "file" (default)  save copies the file into the JSON; restore writes it
+--                                     back (restart Rex to load it)
+--                   "lua"             save merges them into a Lua file of rex.unbind/rex.bind
+--                                     lines that your init.lua requires; restore does nothing
+--                   false             ignore them
+-- opts.shortcuts_file  the app's shortcuts file
+--                 (default: ~/Library/Application Support/<domain>/Shortcuts/shortcuts.json)
+-- opts.shortcuts_lua   the generated Lua file, for shortcuts = "lua"
+--                 (default: ~/.config/rex/shortcuts.lua, beside init.lua; writes follow symlinks)
+-- opts.backup     with shortcuts = "file", keep the replaced file as shortcuts.json.bak
+--                 (default true)
 
 local M = {}
 
@@ -144,7 +158,7 @@ local STATUS_FIELDS = {
   badgesDockIcon = "dock_badge", playsSound = "sound", sound = "sound_name",
 }
 
-local config = { domain = "com.superlogical.rex" }
+local config = { domain = "com.superlogical.rex", shortcuts = "file", backup = true }
 
 ---------------------------------------------------------------------------
 
@@ -178,11 +192,202 @@ local function settings_path()
   return cfg .. "/client-settings.json"
 end
 
+---@return string
+local function shortcuts_path()
+  if config.shortcuts_file then return config.shortcuts_file end
+  return os.getenv("HOME") .. "/Library/Application Support/" .. config.domain .. "/Shortcuts/shortcuts.json"
+end
+
+---@param path string
+---@return string?
+local function read_file(path)
+  local f = io.open(path, "r")
+  if not f then return nil end
+  local s = f:read("*a")
+  f:close()
+  return s
+end
+
+-- The saved settings file, decoded.
+---@return table
+local function read_doc()
+  local path = settings_path()
+  local s = read_file(path)
+  if not s then error("can't read " .. path, 0) end
+  local doc = rex.json.decode(s)
+  if type(doc) ~= "table" or type(doc.prefs) ~= "table" then error(path .. " has no prefs", 0) end
+  return doc
+end
+
+-- A binding's keys as the config file writes them: a sequence joined with >,
+-- prefixed with its mode and a slash.
+---@param b { keys?: string[], mode?: string }
+---@return string?
+local function key_string(b)
+  if type(b.keys) ~= "table" or #b.keys == 0 then return nil end
+  local k = table.concat(b.keys, ">")
+  if b.mode then k = b.mode .. "/" .. k end
+  return k
+end
+
+---------------------------------------------------------------------------
+-- shortcuts = "lua": a generated file of rex.unbind / rex.bind lines.
+--
+-- One entry per line: { op = "bind"|"unbind", key = string|{ mode = name }, action?, args? }.
+-- Saving reads the existing file back by running it with a recording `rex`, so hand edits
+-- (removed lines, changed args) are kept; comments and other code are not.
+
+---@return string
+local function shortcuts_lua_path()
+  if config.shortcuts_lua then return config.shortcuts_lua end
+  local cfg = (os.getenv("XDG_CONFIG_HOME") or (os.getenv("HOME") .. "/.config")) .. "/rex"
+  return cfg .. "/shortcuts.lua"
+end
+
+-- The entries an existing generated file makes, in order. Config Lua's load() takes only a
+-- reader function and ignores an env table, so the file runs as the body of a function whose
+-- `rex` parameter is the recorder. The wrapper adds no line, so errors point at the right line.
+---@param path string
+---@return table[]
+local function read_shortcuts_lua(path)
+  local src = read_file(path)
+  if not src then return {} end
+  local entries = {}
+  local recorder = {
+    bind = function(key, action, args)
+      entries[#entries + 1] = { op = "bind", key = key, action = action, args = args }
+    end,
+    unbind = function(key, action)
+      entries[#entries + 1] = { op = "unbind", key = key, action = action }
+    end,
+  }
+  local chunk, sent = "return function(rex) " .. src .. "\nend", false
+  local fn, err = load(function()
+    if sent then return nil end
+    sent = true
+    return chunk
+  end, "=" .. path, "t")
+  if not fn then error(err, 0) end
+  local ok, e = pcall(function() fn()(recorder) end)
+  if not ok then error(path .. ": " .. tostring(e), 0) end
+  return entries
+end
+
+-- The app's Settings layer as entries: its removals, then its bindings.
+---@param layer table
+---@return table[]
+local function layer_entries(layer)
+  local entries = {}
+  for _, r in ipairs(layer.removals or {}) do
+    local k = key_string(r)
+    if k then
+      entries[#entries + 1] = { op = "unbind", key = k, action = r.action }
+    elseif r.mode and not r.action then
+      entries[#entries + 1] = { op = "unbind", key = { mode = r.mode } }
+    end
+  end
+  for _, b in ipairs(layer.bindings or {}) do
+    local k = key_string(b)
+    if k and b.action then
+      entries[#entries + 1] = { op = "bind", key = k, action = b.action, args = b.args }
+    end
+  end
+  return entries
+end
+
+---@param e table
+---@return string
+local function entry_id(e)
+  local k = type(e.key) == "table" and ("mode:" .. tostring(e.key.mode)) or tostring(e.key)
+  return e.op .. "\0" .. k .. "\0" .. tostring(e.action)
+end
+
+-- Existing entries, with each new entry replacing the one with the same op, key and action,
+-- or appended. Returns the merged list and how many were new.
+---@param old table[]
+---@param new table[]
+---@return table[], integer
+local function merge_entries(old, new)
+  local out, at, added = {}, {}, 0
+  for _, e in ipairs(old) do
+    out[#out + 1] = e
+    at[entry_id(e)] = #out
+  end
+  for _, e in ipairs(new) do
+    local i = at[entry_id(e)]
+    if i then
+      out[i] = e
+    else
+      out[#out + 1] = e
+      at[entry_id(e)] = #out
+      added = added + 1
+    end
+  end
+  return out, added
+end
+
+-- A Lua literal for a JSON-like value, keys sorted.
+---@param v any
+---@return string
+local function lua_literal(v)
+  local t = type(v)
+  if t == "string" then return string.format("%q", v) end
+  if t == "number" or t == "boolean" then return tostring(v) end
+  if t ~= "table" then return "nil" end
+  local parts = {}
+  if #v > 0 then
+    for i = 1, #v do parts[#parts + 1] = lua_literal(v[i]) end
+  else
+    local keys = {}
+    for k in pairs(v) do keys[#keys + 1] = tostring(k) end
+    table.sort(keys)
+    for _, k in ipairs(keys) do
+      local name = k:match("^[%a_][%w_]*$") and k or ("[" .. string.format("%q", k) .. "]")
+      parts[#parts + 1] = name .. " = " .. lua_literal(v[k])
+    end
+  end
+  if #parts == 0 then return "{}" end
+  return "{ " .. table.concat(parts, ", ") .. " }"
+end
+
+-- The generated file: removals first, then bindings, each group in merged order.
+---@param entries table[]
+---@return string
+local function render_shortcuts_lua(entries)
+  local lines = {
+    "-- Rex shortcuts, written by rex-client-settings (Client Settings: Save) from the app's",
+    "-- Settings window. Saving adds new ones and keeps what is here, so it's safe to clear them",
+    "-- in the Settings window afterwards. To drop one, clear it there and delete its line here.",
+    "-- Comments are not kept.",
+    "",
+  }
+  for _, op in ipairs({ "unbind", "bind" }) do
+    for _, e in ipairs(entries) do
+      if e.op == op then
+        local k = lua_literal(e.key)
+        if op == "unbind" then
+          lines[#lines + 1] = e.action and ("rex.unbind(" .. k .. ", " .. lua_literal(e.action) .. ")")
+            or ("rex.unbind(" .. k .. ")")
+        else
+          local a = e.args ~= nil and next(e.args) ~= nil and (", " .. lua_literal(e.args)) or ""
+          lines[#lines + 1] = "rex.bind(" .. k .. ", " .. lua_literal(e.action) .. a .. ")"
+        end
+      end
+    end
+  end
+  return table.concat(lines, "\n") .. "\n"
+end
+
 -- Sorted, indented JSON, so the file diffs cleanly.
+-- Fields that are always lists, so an empty one is written [] rather than {}
+-- (Lua can't tell the two apart). These are the shortcuts file's lists.
+local ARRAY_FIELDS = { bindings = true, removals = true, keys = true, migrations = true }
+
 ---@param v any
 ---@param indent? string
+---@param field? string  the key v is stored under, if any
 ---@return string
-local function encode(v, indent)
+local function encode(v, indent, field)
   indent = indent or ""
   if type(v) ~= "table" then return rex.json.encode(v) or "null" end
   local inner = indent .. "  "
@@ -193,10 +398,10 @@ local function encode(v, indent)
   end
   local keys = {}
   for k in pairs(v) do keys[#keys + 1] = k end
-  if #keys == 0 then return "{}" end
+  if #keys == 0 then return ARRAY_FIELDS[field] and "[]" or "{}" end
   table.sort(keys)
   for _, k in ipairs(keys) do
-    parts[#parts + 1] = inner .. encode(tostring(k)) .. ": " .. encode(v[k], inner)
+    parts[#parts + 1] = inner .. encode(tostring(k)) .. ": " .. encode(v[k], inner, tostring(k))
   end
   return "{\n" .. table.concat(parts, ",\n") .. "\n" .. indent .. "}"
 end
@@ -365,11 +570,30 @@ function M.save(ctx, args)
   args = args or {}
   local path = settings_path()
   local prefs = read_prefs()
+  local doc = { domain = config.domain, prefs = prefs }
+  local out = {}
+  if config.shortcuts then
+    local s = read_file(shortcuts_path())
+    local app = s and rex.json.decode(s) or nil
+    if config.shortcuts == "file" then
+      doc.shortcuts = app
+      local layer = app and app.layer or {}
+      out.shortcuts = #(layer.bindings or {}) + #(layer.removals or {})
+    else -- "lua"
+      local lua_path = shortcuts_lua_path()
+      local new = layer_entries(app and app.layer or {})
+      local merged, added = merge_entries(read_shortcuts_lua(lua_path), new)
+      local f = assert(io.open(lua_path, "w"))
+      f:write(render_shortcuts_lua(merged))
+      f:close()
+      out.shortcuts = { file = lua_path, added = added, total = #merged }
+    end
+  end
   local f = assert(io.open(path, "w"))
-  f:write(encode({ domain = config.domain, prefs = prefs }), "\n")
+  f:write(encode(doc), "\n")
   f:close()
   local steps, left = plan(prefs)
-  local out = { path = path, restorable = #steps, record_only = left }
+  out.path, out.restorable, out.record_only = path, #steps, left
   if args.check then
     local problems = check_map(ctx, prefs)
     if #problems > 0 then out.map_problems = problems end
@@ -381,12 +605,7 @@ end
 ---@param args { dry_run?: boolean, client_id?: string }?
 function M.restore(ctx, args)
   args = args or {}
-  local path = settings_path()
-  local f = assert(io.open(path, "r"))
-  local doc = rex.json.decode(f:read("*a"))
-  f:close()
-  if type(doc) ~= "table" or type(doc.prefs) ~= "table" then error(path .. " has no prefs", 0) end
-
+  local doc = read_doc()
   local steps, left = plan(doc.prefs)
   local client_id = not args.dry_run and app_client(ctx, args.client_id) or nil
   local done, failed = {}, {}
@@ -399,14 +618,44 @@ function M.restore(ctx, args)
       if err ~= nil then failed[#failed + 1] = line .. ": " .. tostring(err) else done[#done + 1] = line end
     end
   end
-  return { dry_run = args.dry_run or false, performed = done, failed = failed, not_restored = left }
+  local out = { dry_run = args.dry_run or false, performed = done, failed = failed, not_restored = left }
+
+  if type(doc.shortcuts) == "table" then
+    if config.shortcuts == "file" then
+      local path = shortcuts_path()
+      if not args.dry_run then
+        local old = config.backup and read_file(path)
+        if old then
+          local b = assert(io.open(path .. ".bak", "w"))
+          b:write(old)
+          b:close()
+        end
+        sh({ "mkdir", "-p", (path:gsub("/[^/]*$", "")) })
+        local f = assert(io.open(path, "w"))
+        f:write(encode(doc.shortcuts), "\n")
+        f:close()
+      end
+      out.shortcuts = { file = path, backup = config.backup and (path .. ".bak") or nil, restart_rex = true }
+    end
+  end
+  if config.shortcuts == "lua" then
+    out.shortcuts = shortcuts_lua_path() .. " (loaded by your init.lua; nothing to restore)"
+  end
+  return out
 end
 
----@param opts? { file?: string, domain?: string }
+---@param opts? { file?: string, domain?: string, shortcuts?: "file"|"lua"|false, shortcuts_file?: string, shortcuts_lua?: string, backup?: boolean }
 function M.setup(opts)
   opts = opts or {}
   config.file = opts.file
   config.domain = opts.domain or config.domain
+  if opts.shortcuts ~= nil then config.shortcuts = opts.shortcuts end
+  config.shortcuts_file = opts.shortcuts_file
+  config.shortcuts_lua = opts.shortcuts_lua
+  if opts.backup ~= nil then config.backup = opts.backup end
+  if config.shortcuts ~= "file" and config.shortcuts ~= "lua" and config.shortcuts ~= false then
+    error("rex_client_settings: opts.shortcuts must be \"file\", \"lua\" or false", 0)
+  end
 
   rex.action({
     name = "client_settings_save",
